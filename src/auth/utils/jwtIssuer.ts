@@ -125,6 +125,10 @@ export class JWTIssuer {
     const jti = this.generateJti();
 
     const claims: JWTClaims = {
+      // Custom claims first: the proxy's registered claims below must win, or
+      // an additional `exp`, `scope`, `jti` or `aud` would rewrite the token
+      // the proxy just decided to issue.
+      ...(additionalClaims || {}),
       aud: this.audience,
       client_id: clientId,
       exp: now + (expiresIn ?? this.accessTokenTtl),
@@ -132,10 +136,6 @@ export class JWTIssuer {
       iss: this.issuer,
       jti,
       scope,
-      // Merge additional claims (custom claims from upstream)
-      ...(additionalClaims || {}),
-      // After the spread: what kind of token this is is the proxy's call, and
-      // no additional claim may change it.
       token_use: "access",
     };
 
@@ -155,6 +155,8 @@ export class JWTIssuer {
     const jti = this.generateJti();
 
     const claims: JWTClaims = {
+      // See issueAccessToken: registered claims overwrite additional ones.
+      ...(additionalClaims || {}),
       aud: this.audience,
       client_id: clientId,
       exp: now + (expiresIn ?? this.refreshTokenTtl),
@@ -162,9 +164,6 @@ export class JWTIssuer {
       iss: this.issuer,
       jti,
       scope,
-      // Merge additional claims (custom claims from upstream)
-      ...(additionalClaims || {}),
-      // After the spread — see issueAccessToken.
       token_use: "refresh",
     };
 

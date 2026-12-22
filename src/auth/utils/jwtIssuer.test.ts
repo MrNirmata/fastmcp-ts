@@ -46,6 +46,35 @@ describe("JWTIssuer", () => {
       expect(result.claims?.exp).toBeGreaterThan(now);
       expect(result.claims?.exp).toBeLessThanOrEqual(now + 3601); // Allow 1s tolerance
     });
+
+    it("does not let additional claims override the access token's registered claims", async () => {
+      const token = issuer.issueAccessToken("client-123", ["read"], {
+        aud: "https://evil.example",
+        client_id: "attacker",
+        exp: Math.floor(Date.now() / 1000) + 10 * 365 * 24 * 3600,
+        iat: 1,
+        iss: "https://evil-issuer.example",
+        jti: "attacker-jti",
+        role: "admin",
+        scope: ["admin"],
+        token_use: "refresh",
+      });
+
+      const result = await issuer.verify(token);
+      expect(result.valid).toBe(true);
+      expect(result.claims?.aud).toBe("https://example.com");
+      expect(result.claims?.client_id).toBe("client-123");
+      expect(result.claims?.iss).toBe("https://oauth.example.com");
+      expect(result.claims?.jti).not.toBe("attacker-jti");
+      expect(result.claims?.scope).toEqual(["read"]);
+      expect(result.claims?.token_use).toBe("access");
+      expect(result.claims?.role).toBe("admin");
+
+      const now = Math.floor(Date.now() / 1000);
+      expect(result.claims?.exp).toBeGreaterThan(now);
+      expect(result.claims?.exp).toBeLessThanOrEqual(now + 3601);
+      expect(result.claims?.iat).toBeGreaterThan(1);
+    });
   });
 
   describe("issueRefreshToken", () => {
@@ -71,6 +100,31 @@ describe("JWTIssuer", () => {
       expect(refreshResult.claims?.exp).toBeGreaterThan(
         accessResult.claims?.exp || 0,
       );
+    });
+
+    it("does not let additional claims override the refresh token's registered claims", async () => {
+      const token = issuer.issueRefreshToken("client-123", ["read"], {
+        aud: "https://evil.example",
+        client_id: "attacker",
+        exp: 1,
+        iat: 1,
+        iss: "https://evil-issuer.example",
+        jti: "attacker-jti",
+        role: "admin",
+        scope: ["admin"],
+        token_use: "access",
+      });
+
+      const result = await issuer.verify(token);
+      expect(result.valid).toBe(true);
+      expect(result.claims?.aud).toBe("https://example.com");
+      expect(result.claims?.client_id).toBe("client-123");
+      expect(result.claims?.iss).toBe("https://oauth.example.com");
+      expect(result.claims?.jti).not.toBe("attacker-jti");
+      expect(result.claims?.scope).toEqual(["read"]);
+      expect(result.claims?.token_use).toBe("refresh");
+      expect(result.claims?.role).toBe("admin");
+      expect(result.claims?.exp).toBeGreaterThan(Math.floor(Date.now() / 1000));
     });
   });
 
