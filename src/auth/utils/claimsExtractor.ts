@@ -110,7 +110,13 @@ export class ClaimsExtractor {
     // Apply prefix to all claim names
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(claims)) {
-      result[`${prefix}${key}`] = value;
+      const prefixed = `${prefix}${key}`;
+      // filterClaims() ran before the prefix was applied, so a prefixed key
+      // can still collide with a protected claim (e.g. "client_" + "id").
+      if (this.PROTECTED_CLAIMS.has(prefixed)) {
+        continue;
+      }
+      result[prefixed] = value;
     }
 
     return result;

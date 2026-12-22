@@ -1,6 +1,39 @@
+import { createHmac } from "crypto";
 import { describe, expect, it } from "vitest";
 
 import { JWTIssuer } from "./jwtIssuer.js";
+
+const SIGNING_KEY = "test-secret-key";
+
+function decodePayload(token: string): Record<string, unknown> {
+  return JSON.parse(
+    Buffer.from(token.split(".")[1], "base64url").toString("utf-8"),
+  );
+}
+
+/** Sign an arbitrary JWT payload with the same HS256 key JWTIssuer uses. */
+function signPayload(payload: unknown, signingKey = SIGNING_KEY): string {
+  const headerB64 = Buffer.from(
+    JSON.stringify({ alg: "HS256", typ: "JWT" }),
+  ).toString("base64url");
+  const payloadB64 = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signature = createHmac("sha256", Buffer.from(signingKey))
+    .update(`${headerB64}.${payloadB64}`)
+    .digest("base64url");
+  return `${headerB64}.${payloadB64}.${signature}`;
+}
+
+const OVERRIDE_CLAIMS = {
+  aud: "https://evil.example",
+  client_id: "attacker",
+  department: "eng",
+  exp: 1,
+  iat: 1,
+  iss: "https://evil-issuer.example",
+  jti: "fixed-jti",
+  scope: ["admin"],
+  token_use: "refresh",
+};
 
 describe("JWTIssuer", () => {
   const issuer = new JWTIssuer({
@@ -8,7 +41,7 @@ describe("JWTIssuer", () => {
     audience: "https://example.com",
     issuer: "https://oauth.example.com",
     refreshTokenTtl: 86400,
-    signingKey: "test-secret-key",
+    signingKey: SIGNING_KEY,
   });
 
   describe("issueAccessToken", () => {
@@ -46,6 +79,29 @@ describe("JWTIssuer", () => {
       expect(result.claims?.exp).toBeGreaterThan(now);
       expect(result.claims?.exp).toBeLessThanOrEqual(now + 3601); // Allow 1s tolerance
     });
+
+    it("should keep proxy claims when additionalClaims try to override them", async () => {
+      const token = issuer.issueAccessToken(
+        "client-123",
+        ["read", "write"],
+        OVERRIDE_CLAIMS,
+      );
+      const payload = decodePayload(token);
+      const result = await issuer.verify(token);
+
+      expect(result.valid).toBe(true);
+      expect(payload.aud).toBe("https://example.com");
+      expect(payload.client_id).toBe("client-123");
+      expect(payload.iss).toBe("https://oauth.example.com");
+      expect(payload.jti).not.toBe("fixed-jti");
+      expect(payload.scope).toEqual(["read", "write"]);
+      expect(payload.token_use).toBe("access");
+      expect(payload.department).toBe("eng");
+      expect(payload.iat).not.toBe(1);
+      expect(payload.exp).not.toBe(1);
+      expect(result.claims?.client_id).toBe("client-123");
+      expect(result.claims?.scope).toEqual(["read", "write"]);
+    });
   });
 
   describe("issueRefreshToken", () => {
@@ -71,6 +127,28 @@ describe("JWTIssuer", () => {
       expect(refreshResult.claims?.exp).toBeGreaterThan(
         accessResult.claims?.exp || 0,
       );
+    });
+
+    it("should keep proxy claims when additionalClaims try to override them", async () => {
+      const token = issuer.issueRefreshToken("client-123", ["read", "write"], {
+        ...OVERRIDE_CLAIMS,
+        token_use: "access",
+      });
+      const payload = decodePayload(token);
+      const result = await issuer.verify(token);
+
+      expect(result.valid).toBe(true);
+      expect(payload.aud).toBe("https://example.com");
+      expect(payload.client_id).toBe("client-123");
+      expect(payload.iss).toBe("https://oauth.example.com");
+      expect(payload.jti).not.toBe("fixed-jti");
+      expect(payload.scope).toEqual(["read", "write"]);
+      expect(payload.token_use).toBe("refresh");
+      expect(payload.department).toBe("eng");
+      expect(payload.iat).not.toBe(1);
+      expect(payload.exp).not.toBe(1);
+      expect(result.claims?.client_id).toBe("client-123");
+      expect(result.claims?.scope).toEqual(["read", "write"]);
     });
   });
 
@@ -156,7 +234,7 @@ describe("JWTIssuer", () => {
         accessTokenTtl: 1, // 1 second
         audience: "https://example.com",
         issuer: "https://oauth.example.com",
-        signingKey: "test-secret-key",
+        signingKey: SIGNING_KEY,
       });
 
       const token = shortLivedIssuer.issueAccessToken("client-123", ["read"]);
@@ -175,7 +253,7 @@ describe("JWTIssuer", () => {
       const otherIssuer = new JWTIssuer({
         audience: "https://example.com",
         issuer: "https://other-issuer.com",
-        signingKey: "test-secret-key",
+        signingKey: SIGNING_KEY,
       });
 
       const token = otherIssuer.issueAccessToken("client-123", ["read"]);
@@ -189,7 +267,7 @@ describe("JWTIssuer", () => {
       const otherAudienceIssuer = new JWTIssuer({
         audience: "https://other-audience.com",
         issuer: "https://oauth.example.com",
-        signingKey: "test-secret-key",
+        signingKey: SIGNING_KEY,
       });
 
       const token = otherAudienceIssuer.issueAccessToken("client-123", [
@@ -212,6 +290,37 @@ describe("JWTIssuer", () => {
       for (const result of results) {
         expect(result.valid).toBe(false);
         expect(result.error).toBeTruthy();
+      }
+    });
+
+    it("should reject validly signed tokens with missing or non-numeric exp", async () => {
+      const baseClaims = {
+        aud: "https://example.com",
+        client_id: "client-123",
+        iat: Math.floor(Date.now() / 1000),
+        iss: "https://oauth.example.com",
+        jti: "test-jti",
+        scope: ["read"],
+        token_use: "access",
+      };
+
+      const missingExp = await issuer.verify(signPayload(baseClaims));
+      expect(missingExp.valid).toBe(false);
+      expect(missingExp.error).toBe("Token expired");
+      expect(missingExp.claims).toBeTruthy();
+
+      for (const exp of ["never", null, true, Number.NaN]) {
+        const result = await issuer.verify(signPayload({ ...baseClaims, exp }));
+        expect(result.valid).toBe(false);
+        expect(result.error).toBe("Token expired");
+      }
+    });
+
+    it("should reject validly signed tokens whose payload is not a JSON object", async () => {
+      for (const payload of [null, ["a", "b"], "text", 42, true]) {
+        const result = await issuer.verify(signPayload(payload));
+        expect(result.valid).toBe(false);
+        expect(result.error).toBe("Invalid token format");
       }
     });
   });

@@ -65,4 +65,19 @@ describe("ClaimsExtractor custom-claims passthrough", () => {
       await expect(extractor.extract(token, "access")).resolves.toBeNull();
     }
   });
+
+  it("drops claims whose prefixed key matches a protected claim", async () => {
+    const clientPrefixed = new ClaimsExtractor({ claimPrefix: "client_" });
+    expect(
+      await clientPrefixed.extract(
+        jwtWith({ id: "attacker", role: "user" }),
+        "access",
+      ),
+    ).toEqual({ client_role: "user" });
+
+    const tokenPrefixed = new ClaimsExtractor({ claimPrefix: "token_" });
+    expect(
+      await tokenPrefixed.extract(jwtWith({ use: "refresh" }), "access"),
+    ).toEqual({});
+  });
 });

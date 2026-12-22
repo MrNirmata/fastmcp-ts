@@ -125,6 +125,8 @@ export class JWTIssuer {
     const jti = this.generateJti();
 
     const claims: JWTClaims = {
+      // Merge additional claims first so proxy claims below always win.
+      ...(additionalClaims || {}),
       aud: this.audience,
       client_id: clientId,
       exp: now + (expiresIn ?? this.accessTokenTtl),
@@ -132,10 +134,6 @@ export class JWTIssuer {
       iss: this.issuer,
       jti,
       scope,
-      // Merge additional claims (custom claims from upstream)
-      ...(additionalClaims || {}),
-      // After the spread: what kind of token this is is the proxy's call, and
-      // no additional claim may change it.
       token_use: "access",
     };
 
@@ -155,6 +153,8 @@ export class JWTIssuer {
     const jti = this.generateJti();
 
     const claims: JWTClaims = {
+      // Merge additional claims first so proxy claims below always win.
+      ...(additionalClaims || {}),
       aud: this.audience,
       client_id: clientId,
       exp: now + (expiresIn ?? this.refreshTokenTtl),
@@ -162,9 +162,6 @@ export class JWTIssuer {
       iss: this.issuer,
       jti,
       scope,
-      // Merge additional claims (custom claims from upstream)
-      ...(additionalClaims || {}),
-      // After the spread — see issueAccessToken.
       token_use: "refresh",
     };
 
@@ -208,14 +205,35 @@ export class JWTIssuer {
       }
 
       // Decode claims
-      const claims: JWTClaims = JSON.parse(
+      const decoded: unknown = JSON.parse(
         Buffer.from(payloadB64, "base64url").toString("utf-8"),
       );
+
+      // A JWT payload is a JSON object (RFC 7519 §7.2). Anything else, such
+      // as null, an array, or a primitive, has no claims to validate.
+      if (
+        typeof decoded !== "object" ||
+        decoded === null ||
+        Array.isArray(decoded)
+      ) {
+        return {
+          error: "Invalid token format",
+          valid: false,
+        };
+      }
+
+      const claims = decoded as JWTClaims;
 
       // Validate claims
       const now = Math.floor(Date.now() / 1000);
 
-      if (claims.exp <= now) {
+      // Missing or non-numeric exp must fail closed: `undefined <= now` and
+      // `"never" <= now` are both false, which would otherwise accept the token.
+      if (
+        typeof claims.exp !== "number" ||
+        !Number.isFinite(claims.exp) ||
+        claims.exp <= now
+      ) {
         return {
           claims,
           error: "Token expired",
