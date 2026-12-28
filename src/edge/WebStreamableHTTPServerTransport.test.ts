@@ -1951,4 +1951,154 @@ describe("WebStreamableHTTPServerTransport", () => {
     ]);
     expect(settled).toBe("settled");
   });
+
+  it("should reject a JSON-mode batch that reuses a request id", async () => {
+    const transport = new WebStreamableHTTPServerTransport({
+      enableJsonResponse: true,
+      sessionIdGenerator: () => "test-session",
+    });
+    await createSlowToolServer(20).connect(transport);
+    await transport.handleRequest(createInitializeRequest("application/json"));
+
+    const response = await transport.handleRequest(
+      createPostRequest(
+        [createToolCall(1, "one"), createToolCall(1, "two")],
+        "application/json",
+        "test-session",
+      ),
+    );
+
+    // JSON-RPC clients match batch replies by id, so two requests with the
+    // same id cannot be answered as a correlatable batch.
+    expect(response.status).toBe(400);
+    const body: JsonResponse = await response.json();
+    expect(body).toMatchObject({
+      error: { code: -32600 },
+      id: null,
+      jsonrpc: "2.0",
+    });
+  });
+
+  it("should isolate concurrent JSON POSTs that reuse the same request id", async () => {
+    const transport = new WebStreamableHTTPServerTransport({
+      enableJsonResponse: true,
+      sessionIdGenerator: () => "test-session",
+    });
+    await createSlowToolServer(30).connect(transport);
+    await transport.handleRequest(createInitializeRequest("application/json"));
+
+    const [first, second] = await Promise.all([
+      transport.handleRequest(
+        createPostRequest(
+          createToolCall(7, "one"),
+          "application/json",
+          "test-session",
+        ),
+      ),
+      transport.handleRequest(
+        createPostRequest(
+          createToolCall(7, "two"),
+          "application/json",
+          "test-session",
+        ),
+      ),
+    ]);
+
+    const firstBody: JsonResponse = await first.json();
+    const secondBody: JsonResponse = await second.json();
+    const texts = [
+      firstBody.result.content[0].text,
+      secondBody.result.content[0].text,
+    ].sort();
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(firstBody.id).toBe(7);
+    expect(secondBody.id).toBe(7);
+    expect(texts).toEqual(["done:one", "done:two"]);
+  });
+
+  it("should isolate concurrent SSE POSTs that reuse the same request id", async () => {
+    const transport = new WebStreamableHTTPServerTransport({
+      sessionIdGenerator: () => "test-session",
+    });
+    await createSlowToolServer(30).connect(transport);
+    const accept = "application/json, text/event-stream";
+    await readSSEBody(
+      await transport.handleRequest(createInitializeRequest(accept)),
+    );
+
+    const [first, second] = await Promise.all([
+      transport.handleRequest(
+        createPostRequest(createToolCall(7, "one"), accept, "test-session"),
+      ),
+      transport.handleRequest(
+        createPostRequest(createToolCall(7, "two"), accept, "test-session"),
+      ),
+    ]);
+
+    const [firstBody, secondBody] = await Promise.all([
+      readSSEBody(first),
+      readSSEBody(second),
+    ]);
+    const bodies = [firstBody, secondBody];
+
+    expect(bodies.some((body) => body?.includes("done:one"))).toBe(true);
+    expect(bodies.some((body) => body?.includes("done:two"))).toBe(true);
+    expect(firstBody).not.toEqual(secondBody);
+  });
+
+  it("should cancel every in-flight JSON POST that shares a request id", async () => {
+    const transport = new WebStreamableHTTPServerTransport({
+      enableJsonResponse: true,
+      sessionIdGenerator: () => "test-session",
+    });
+    await createHangingToolServer().connect(transport);
+    await transport.handleRequest(createInitializeRequest("application/json"));
+
+    const internals = transport as unknown as TransportInternals;
+    const first = transport.handleRequest(
+      createPostRequest(
+        createToolCall(7, "never"),
+        "application/json",
+        "test-session",
+      ),
+    );
+    const second = transport.handleRequest(
+      createPostRequest(
+        createToolCall(7, "never"),
+        "application/json",
+        "test-session",
+      ),
+    );
+    await flushMicrotasks();
+    expect(internals._jsonResponseCollectors.size).toBe(2);
+
+    const cancelled = await transport.handleRequest(
+      createPostRequest(
+        createCancelledNotification(7),
+        "application/json",
+        "test-session",
+      ),
+    );
+    expect(cancelled.status).toBe(202);
+
+    const [firstResponse, secondResponse] = await Promise.all([
+      Promise.race([
+        first,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000)),
+      ]),
+      Promise.race([
+        second,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000)),
+      ]),
+    ]);
+
+    expect(firstResponse).not.toBeNull();
+    expect(secondResponse).not.toBeNull();
+    expect(firstResponse?.status).toBe(202);
+    expect(secondResponse?.status).toBe(202);
+    expect(internals._jsonResponseCollectors.size).toBe(0);
+    expect(internals._requestToStreamMapping.size).toBe(0);
+  });
 });

@@ -240,6 +240,12 @@ export class WebStreamableHTTPServerTransport implements Transport {
   private _replaysInFlight = new Set<SSEStream>();
 
   private _requestToStreamMapping = new Map<RequestId, StreamId>();
+  /**
+   * Client-facing id for each in-flight routing key. Concurrent POSTs may
+   * reuse a JSON-RPC id, so the map above is keyed by a unique routing id
+   * assigned at dispatch and restored before a reply is written.
+   */
+  private _routingOriginalIds = new Map<RequestId, RequestId>();
 
   private _sessionClosing = false;
   /**
@@ -346,10 +352,27 @@ export class WebStreamableHTTPServerTransport implements Transport {
       requestId = message.id;
     }
 
+    const routingId =
+      requestId === undefined ? undefined : this.resolveRoutingId(requestId);
+    let outbound = message;
+    if (isResponse && routingId !== undefined) {
+      const originalId = this._routingOriginalIds.get(routingId);
+      if (
+        originalId !== undefined &&
+        (isJSONRPCResponse(outbound) || isJSONRPCError(outbound)) &&
+        outbound.id !== originalId
+      ) {
+        outbound = { ...outbound, id: originalId };
+      }
+      requestId = originalId ?? requestId;
+    }
+
     const streamId =
       requestId === undefined
         ? this._standaloneSseStreamId
-        : this._requestToStreamMapping.get(requestId);
+        : routingId === undefined
+          ? undefined
+          : this._requestToStreamMapping.get(routingId);
 
     if (streamId) {
       // JSON mode has no stream to write to: collect the responses instead and
@@ -357,7 +380,7 @@ export class WebStreamableHTTPServerTransport implements Transport {
       const collector = this._jsonResponseCollectors.get(streamId);
       if (collector) {
         if (isResponse && requestId !== undefined) {
-          collector.responses.set(requestId, message);
+          collector.responses.set(requestId, outbound);
           this.settleJsonResponse(streamId, collector);
         }
         return;
@@ -375,13 +398,13 @@ export class WebStreamableHTTPServerTransport implements Transport {
         try {
           let eventId: string | undefined;
           if (store) {
-            eventId = await store.storeEvent(streamId, message);
+            eventId = await store.storeEvent(streamId, outbound);
           }
           if (writer) {
             if (eventId === undefined) {
-              await this.writeSSEEvent(writer, message);
+              await this.writeSSEEvent(writer, outbound);
             } else {
-              await this.writeSSEEventWithId(writer, eventId, message);
+              await this.writeSSEEventWithId(writer, eventId, outbound);
             }
           }
         } catch (error) {
@@ -397,11 +420,11 @@ export class WebStreamableHTTPServerTransport implements Transport {
         // and giving up on a failed write strands the entry until the session
         // ends.
         if (
-          requestId !== undefined &&
+          routingId !== undefined &&
           isResponse &&
-          this._requestToStreamMapping.get(requestId) === streamId
+          this._requestToStreamMapping.get(routingId) === streamId
         ) {
-          this._requestToStreamMapping.delete(requestId);
+          this.dropRoute(routingId);
           const streamInUse = Array.from(
             this._requestToStreamMapping.values(),
           ).includes(streamId);
@@ -469,6 +492,11 @@ export class WebStreamableHTTPServerTransport implements Transport {
         status,
       },
     );
+  }
+
+  private dropRoute(routingId: RequestId): void {
+    this._requestToStreamMapping.delete(routingId);
+    this._routingOriginalIds.delete(routingId);
   }
 
   /**
@@ -788,6 +816,15 @@ export class WebStreamableHTTPServerTransport implements Transport {
     const requestIds = messages
       .filter((msg) => isJSONRPCRequest(msg))
       .map((msg) => msg.id);
+    // JSON-RPC clients correlate batch replies by id, so a reused id inside
+    // one POST cannot produce a response array the caller can match.
+    if (new Set(requestIds).size !== requestIds.length) {
+      return this.createErrorResponse(
+        400,
+        -32600,
+        "Invalid Request: Duplicate request ID in batch",
+      );
+    }
     // A client that listed only `application/json` said it cannot take a
     // stream, so answering one would hand it a body it never accepted. The
     // stream is still the default: with both listed, or when
@@ -802,12 +839,20 @@ export class WebStreamableHTTPServerTransport implements Transport {
     // responses asynchronously and send() routes them back by request id.
     let jsonResponses: Promise<JSONRPCMessage[]> | undefined;
     let sseReadable: ReadableStream<Uint8Array> | undefined;
+    const dispatchMessages: JSONRPCMessage[] = [];
     if (requestIds.length > 0) {
       // Must be unique: a wall-clock id collides between two POSTs issued in
       // the same millisecond, which would cross-deliver their responses.
       const streamId = crypto.randomUUID();
-      for (const id of requestIds) {
-        this._requestToStreamMapping.set(id, streamId);
+      for (const message of messages) {
+        if (isJSONRPCRequest(message)) {
+          dispatchMessages.push({
+            ...message,
+            id: this.registerRequestRoute(message.id, streamId),
+          });
+        } else {
+          dispatchMessages.push(message);
+        }
       }
 
       if (useJsonResponse) {
@@ -823,21 +868,46 @@ export class WebStreamableHTTPServerTransport implements Transport {
         this.trackStream(streamId, stream);
         sseReadable = stream.readable;
       }
+    } else {
+      dispatchMessages.push(...messages);
     }
 
     // A cancelled request is never answered — the SDK suppresses the response
     // of a request whose abort signal fired — so send() never runs for its id
     // and nothing else would ever drop its routing entry. Release it here.
-    for (const message of messages) {
+    // Concurrent POSTs may share the client id, so rewrite the notification
+    // onto every matching routing id before the SDK looks up its abort
+    // controller.
+    const cancelledDispatch: JSONRPCMessage[] = [];
+    for (const message of dispatchMessages) {
       const cancelled = CancelledNotificationSchema.safeParse(message);
       if (cancelled.success && cancelled.data.params.requestId !== undefined) {
+        const routingIds = this.routingIdsForClientId(
+          cancelled.data.params.requestId,
+        );
         await this.releaseCancelledRequest(cancelled.data.params.requestId);
+        if (routingIds.length === 0) {
+          cancelledDispatch.push(message);
+          continue;
+        }
+        for (const routingId of routingIds) {
+          cancelledDispatch.push({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            params: {
+              ...cancelled.data.params,
+              requestId: routingId,
+            },
+          });
+        }
+        continue;
       }
+      cancelledDispatch.push(message);
     }
 
     // Process messages through the transport
     const requestInfo = { headers: Object.fromEntries(request.headers) };
-    for (const message of messages) {
+    for (const message of cancelledDispatch) {
       this.onmessage?.(message, {
         authInfo: undefined,
         requestInfo,
@@ -1014,6 +1084,16 @@ export class WebStreamableHTTPServerTransport implements Transport {
     return response;
   }
 
+  private registerRequestRoute(
+    originalId: RequestId,
+    streamId: StreamId,
+  ): RequestId {
+    const routingId = crypto.randomUUID();
+    this._requestToStreamMapping.set(routingId, streamId);
+    this._routingOriginalIds.set(routingId, originalId);
+    return routingId;
+  }
+
   /**
    * Settle the routing state of a request the client cancelled, which will
    * therefore never produce a response: the same drain `send()` performs once
@@ -1021,10 +1101,19 @@ export class WebStreamableHTTPServerTransport implements Transport {
    * no-op if the response won the race against the cancellation.
    */
   private async releaseCancelledRequest(requestId: RequestId): Promise<void> {
-    const streamId = this._requestToStreamMapping.get(requestId);
+    const routingIds = this.routingIdsForClientId(requestId);
+    for (const routingId of routingIds) {
+      await this.releaseCancelledRoute(routingId);
+    }
+  }
+
+  private async releaseCancelledRoute(routingId: RequestId): Promise<void> {
+    const streamId = this._requestToStreamMapping.get(routingId);
     if (streamId === undefined) {
       return;
     }
+
+    const originalId = this._routingOriginalIds.get(routingId) ?? routingId;
 
     // A JSON-mode POST has no stream to close: it is parked on its collector,
     // which would keep waiting for a response that is never coming. Stop
@@ -1033,14 +1122,14 @@ export class WebStreamableHTTPServerTransport implements Transport {
     const collector = this._jsonResponseCollectors.get(streamId);
     if (collector) {
       collector.expectedIds = collector.expectedIds.filter(
-        (id) => id !== requestId,
+        (id) => id !== originalId,
       );
-      this._requestToStreamMapping.delete(requestId);
+      this.dropRoute(routingId);
       this.settleJsonResponse(streamId, collector);
       return;
     }
 
-    this._requestToStreamMapping.delete(requestId);
+    this.dropRoute(routingId);
     const streamInUse = Array.from(
       this._requestToStreamMapping.values(),
     ).includes(streamId);
@@ -1090,6 +1179,30 @@ export class WebStreamableHTTPServerTransport implements Transport {
     }
     this._jsonResponseCollectors.clear();
     this._requestToStreamMapping.clear();
+    this._routingOriginalIds.clear();
+  }
+
+  private resolveRoutingId(requestId: RequestId): RequestId | undefined {
+    if (this._requestToStreamMapping.has(requestId)) {
+      return requestId;
+    }
+
+    const matches = this.routingIdsForClientId(requestId);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  private routingIdsForClientId(requestId: RequestId): RequestId[] {
+    if (this._routingOriginalIds.has(requestId)) {
+      return [requestId];
+    }
+
+    const matches: RequestId[] = [];
+    for (const [routingId, originalId] of this._routingOriginalIds) {
+      if (originalId === requestId) {
+        matches.push(routingId);
+      }
+    }
+    return matches;
   }
 
   /**
@@ -1110,8 +1223,12 @@ export class WebStreamableHTTPServerTransport implements Transport {
     }
 
     this._jsonResponseCollectors.delete(streamId);
-    for (const id of collector.expectedIds) {
-      this._requestToStreamMapping.delete(id);
+    for (const [routingId, mappedStreamId] of [
+      ...this._requestToStreamMapping,
+    ]) {
+      if (mappedStreamId === streamId) {
+        this.dropRoute(routingId);
+      }
     }
     collector.resolve(responses);
   }
@@ -1198,7 +1315,7 @@ export class WebStreamableHTTPServerTransport implements Transport {
       // GET stream, which is never a request target.
       for (const [requestId, mappedStreamId] of this._requestToStreamMapping) {
         if (mappedStreamId === streamId) {
-          this._requestToStreamMapping.delete(requestId);
+          this.dropRoute(requestId);
         }
       }
     };
