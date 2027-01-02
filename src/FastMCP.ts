@@ -3638,16 +3638,29 @@ export class FastMCPSession<
               return;
             }
 
+            // `progress` is required and must be a JSON number. NaN and
+            // Infinity survive in-memory delivery and become `null` on the
+            // wire, and a missing value fails the same schema, so a client
+            // that asked for progress would reject the notification.
+            if (!Number.isFinite(progress.progress)) {
+              return;
+            }
+
             try {
               // Send via the request-scoped notifier so the SDK tags the message with
               // this call's relatedRequestId. Without it, the notification has no request
               // to attach to and falls back to the standalone GET SSE stream — which
               // doesn't exist for stateless HTTP transports, so it's silently dropped.
+              const { total, ...progressParams } = progress;
+
               await sendNotification({
                 method: "notifications/progress",
                 params: {
-                  ...progress,
+                  ...progressParams,
                   progressToken,
+                  ...(total !== undefined && Number.isFinite(total)
+                    ? { total }
+                    : {}),
                 },
               });
 
